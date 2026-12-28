@@ -196,6 +196,21 @@ pub trait WriteHalf: core::fmt::Debug {
     fn flush(&mut self) -> impl Future<Output = crate::Result<()>> {
         async { Ok(()) }
     }
+
+    /// Have `write`, which writes to sockets of this type, wait for nothing but its peer.
+    ///
+    /// Some runtimes have a task that did a lot of I/O in a row wait with its next write until
+    /// other tasks have run, even if the socket has room. The servers use this to tell such a write
+    /// from one that waits for the peer to make room. The default returns `write` as it is, which
+    /// is for runtimes that do no such thing. With one that does, a server at its limit would close
+    /// connections whose clients read their replies.
+    #[doc(hidden)]
+    fn unconstrained<F>(write: F) -> impl Future<Output = F::Output>
+    where
+        F: Future,
+    {
+        write
+    }
 }
 
 /// A socket that is a Unix domain socket, which it can be given up as.

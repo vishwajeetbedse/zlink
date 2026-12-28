@@ -110,7 +110,10 @@ where
     /// socket, and the pidfd that comes with the credentials of the client. Each file descriptor
     /// that a client sends counts as one until the method that gets it returns. If the method
     /// streams its replies, or upgrades the connection to another protocol, it counts until the
-    /// stream or that protocol ends.
+    /// stream or that protocol ends. Each file descriptor of a reply counts as one while the
+    /// server waits for the client to read. On macOS, each socket of a reply counts until the
+    /// connection ends, as the server has to keep it open for as long: the system could shut it
+    /// down on its way to the client otherwise.
     ///
     /// All clients together can take up three quarters of the file descriptors that the process
     /// can have open (`RLIMIT_NOFILE`) when the server starts to run. The clients of one user can
@@ -120,20 +123,21 @@ where
     /// several users.
     ///
     /// `RLIMIT_NOFILE` is usually 1024 on Linux. This makes 384 connections if the clients send no
-    /// file descriptors, and 288 if they are all of one user. If your service has more clients at
-    /// once, or gets many file descriptors from them, raise `RLIMIT_NOFILE` before you run the
-    /// server.
+    /// file descriptors, and 288 if they are all of one user. On macOS, it's usually 256, which
+    /// makes 96 and 72. If your service has more clients at once, or gets many file descriptors
+    /// from them, raise `RLIMIT_NOFILE` before you run the server.
     ///
     /// The server closes the connections that go over the limit, as the Varlink specification
     /// recommends: those of further clients until others leave, and that of a client that sends
-    /// more file descriptors than there's room for. It may also refuse a client right after
-    /// another one left, as it may not know that yet. The connections that you give to the server
-    /// count too, but it serves all of them (see [`Server::with_connections`]).
+    /// more file descriptors than there's room for, or doesn't read those that it gets. It may also
+    /// refuse a client right after another one left, as it may not know that yet. The connections
+    /// that you give to the server count too, but it serves all of them (see
+    /// [`Server::with_connections`]).
     ///
-    /// The limit doesn't count the file descriptors that your service opens, those that it receives
-    /// over an upgraded connection or keeps once a method is done, or those of other servers in the
-    /// process. If these use up the rest, the server fails to accept the next connection, and
-    /// returns the error.
+    /// The limit doesn't count the other file descriptors that your service opens, those that it
+    /// receives over an upgraded connection or keeps once a method is done, or those of other
+    /// servers in the process. If these use up the rest, the server fails to accept the next
+    /// connection, and returns the error.
     ///
     /// # Caveats
     ///
@@ -204,7 +208,7 @@ where
             Self::serve(&mut listener, &mut service, connections, limit, stop).await?;
         for conn in &mut connections {
             // The limit is that of the server alone.
-            conn.read_mut().take_fd_usage();
+            conn.take_fd_usage();
         }
 
         Ok(Stopped {
@@ -248,7 +252,7 @@ where
             Service::take_in(&mut conn);
             // The server serves these even if they go over the limit.
             let usage = limit.new_usage(conn.read().peer_user());
-            conn.read_mut().set_fd_usage(usage);
+            conn.set_fd_usage(usage);
             // What the connection still has to write goes before its next method call.
             let writing = write_rest(Box::new(conn), NextStep::Receive, &give_back);
             background.push(Box::pin(maybe_done(writing)));
@@ -289,7 +293,7 @@ where
             });
             if let Some((mut conn, mut usage)) = accepted.take() {
                 if usage.add(FdUsage::CONNECTION) {
-                    conn.read_mut().set_fd_usage(usage);
+                    conn.set_fd_usage(usage);
                     reads.push(Box::pin(read_call(conn, &give_back)));
                 } else if turns_left == 0 {
                     debug!("Closing client {}, as there's no room for it", conn.id());
@@ -344,7 +348,11 @@ where
                 // 0. Drive the futures in the background. They take in nothing more, so they can
                 // come before the stop, and have to: a connection whose upgrade was just confirmed
                 // is taken over even if the server stops then.
-                () = poll_fn(|cx| poll_background(&mut background, cx)).fuse() => (),
+                () = poll_fn(|cx| poll_background(&mut background, cx)).fuse() => {
+                    // They can write even if the runtime has this task wait until others have run
+                    // (see `WriteConnection::flush_to_client`), so let those run now.
+                    yield_now().await;
+                }
                 // 1. Stop, which comes before the rest so that nothing more is taken once it's time
                 // to.
                 () = stop => stopped = true,
@@ -656,7 +664,7 @@ where
     Upgrade: TakeOver<Sock>,
 {
     let id = conn.id();
-    let flushed = unless_given_back(pin!(conn.flush()), give_back).await;
+    let flushed = unless_given_back(pin!(conn.flush_to_client()), give_back).await;
 
     match (flushed, next) {
         (Some(Err(e)), _) => {
@@ -669,7 +677,7 @@ where
         (Some(Ok(())), NextStep::Upgrade(state)) => {
             trace!("Client {} upgraded, handing over its socket", id);
             // The connection takes up as much as before, until the state is done with it.
-            let _usage = conn.read_mut().take_fd_usage();
+            let _usage = conn.take_fd_usage();
             let serving = pin!(state.take_over(Upgraded::new(*conn)));
             unless_given_back(serving, give_back).await;
             trace!("Done serving upgraded client {}", id);

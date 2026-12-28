@@ -1,6 +1,7 @@
 //! File descriptors passed over Unix sockets, for the tests of zlink and of its runtime crates.
 
 use std::{
+    fs::File,
     io::{self, Read, Write},
     os::{
         fd::{AsFd, OwnedFd},
@@ -63,6 +64,11 @@ pub fn fd() -> OwnedFd {
     let (fd, _) = UnixStream::pair().unwrap();
 
     fd.into()
+}
+
+/// A file descriptor to pass that isn't a socket.
+pub fn file() -> OwnedFd {
+    File::open("/dev/null").unwrap().into()
 }
 
 /// Whether a socket can refuse the file descriptors that its peer sends, which takes the

@@ -372,14 +372,14 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     ///
     /// The connection receives nothing after a message whose file descriptors go over the limit.
     #[cfg(feature = "server")]
-    pub(crate) fn set_fd_usage(&mut self, usage: FdUsage) {
+    pub(super) fn set_fd_usage(&mut self, usage: FdUsage) {
         self.fd_usage = Some(usage);
         self.count_fds();
     }
 
     /// Take what counts the file descriptors of the connection, which has no limit then.
     #[cfg(feature = "server")]
-    pub(crate) fn take_fd_usage(&mut self) -> Option<FdUsage> {
+    pub(super) fn take_fd_usage(&mut self) -> Option<FdUsage> {
         self.fd_usage.take()
     }
 

@@ -64,11 +64,13 @@ impl FdLimit {
     }
 }
 
-/// How many file descriptors a connection of a server takes up, which counts towards the limit of
-/// the server until this is dropped.
+/// How many file descriptors a half of a connection of a server takes up, which count towards the
+/// limit of the server until this is dropped.
 ///
-/// These are those of the connection itself, and those that its client sent and that the service
-/// isn't done with yet.
+/// The read half takes up those of the connection itself, and those that its client sent and that
+/// the service isn't done with yet. The write half takes up those of the replies that wait for the
+/// client to make room for them and, on macOS, the sockets that it sent, which it keeps open until
+/// the connection ends.
 #[derive(Debug)]
 pub(crate) struct FdUsage {
     num: usize,
@@ -100,6 +102,20 @@ impl FdUsage {
         self.set(self.num + num);
 
         true
+    }
+
+    /// What counts those that the other half of the connection takes up, which are none so far.
+    pub(super) fn of_other_half(&self) -> Self {
+        Self {
+            num: 0,
+            by_user: self.by_user.clone(),
+            total: self.total.clone(),
+        }
+    }
+
+    /// How many this counts.
+    pub(super) fn num(&self) -> usize {
+        self.num
     }
 
     /// Count `num` in all, even if that goes over the limit.

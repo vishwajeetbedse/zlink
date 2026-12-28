@@ -172,6 +172,13 @@ impl socket::WriteHalf for WriteHalf {
             .await
             .map_err(Into::into)
     }
+
+    fn unconstrained<F>(write: F) -> impl Future<Output = F::Output>
+    where
+        F: Future,
+    {
+        tokio::task::coop::unconstrained(write)
+    }
 }
 
 impl AsFd for WriteHalf {
@@ -194,6 +201,8 @@ mod tests {
             fd::{FromRawFd, IntoRawFd},
             unix::net::UnixStream as StdUnixStream,
         },
+        pin::pin,
+        task::{Context, Waker},
         time::Duration,
     };
 
@@ -313,6 +322,21 @@ mod tests {
         assert!(peer_closed(&kept));
     }
 
+    /// An unconstrained write goes through where others wait until other tasks have run, as Tokio
+    /// lets a task do only so much I/O before that.
+    #[tokio::test]
+    async fn unconstrained_write_doesnt_wait_for_other_tasks() {
+        let (ours, _theirs) = StdUnixStream::pair().unwrap();
+        let (_read, mut half) = Stream::try_from(ours).unwrap().split();
+        // Tokio finds out that the socket has room.
+        write(&mut half).await.unwrap();
+
+        let mut cx = Context::from_waker(Waker::noop());
+        while pin!(write(&mut half)).poll(&mut cx).is_ready() {}
+        let unconstrained = <WriteHalf as socket::WriteHalf>::unconstrained(write(&mut half));
+        assert!(pin!(unconstrained).poll(&mut cx).is_ready());
+    }
+
     /// The peer of a read half that refuses file descriptors fails to send them, where the kernel
     /// can refuse them, until the read half takes them again.
     #[cfg(target_os = "linux")]
@@ -326,5 +350,19 @@ mod tests {
         check_refused(send_fd(&theirs));
         socket::ReadHalf::set_pass_fds(&read, true).unwrap();
         send_fd(&theirs).unwrap();
+    }
+
+    /// Write a byte to `half`.
+    async fn write(half: &mut WriteHalf) -> Result<usize> {
+        let fds: &[BorrowedFd<'_>] = &[];
+
+        socket::WriteHalf::write(
+            half,
+            b"a",
+            fds,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await
     }
 }

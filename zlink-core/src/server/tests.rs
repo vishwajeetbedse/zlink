@@ -17,7 +17,10 @@ use crate::{
     test_utils::mock_socket::MockSocket,
 };
 #[cfg(feature = "std")]
-use crate::{connection::Uid, test_utils::fds::fd};
+use crate::{
+    connection::Uid,
+    test_utils::fds::{fd, file},
+};
 
 #[tokio::test]
 async fn confirmed_upgrade_is_handed_over() {
@@ -392,7 +395,7 @@ async fn stopped_server_gives_back_its_connections() {
     // The call under way got its reply before the server stopped.
     assert_eq!(conn.write().write_half().written_data(), b"{}\0");
     // The limit of the server doesn't apply to the connection any more.
-    assert!(conn.read_mut().take_fd_usage().is_none());
+    assert!(conn.take_fd_usage().is_none());
 
     // Another server serves the connection on, starting with the call that the first one read.
     Server::new(Sockets(Some(VecDeque::new())), stopped.service)
@@ -586,20 +589,13 @@ async fn full_server_with_replies_to_send_closes_further_connections() {
     let [streaming, further] =
         [&[stream][..], &[]].map(|reads| MockSocket::with_reads(reads, Vec::new()).staying_open());
     let calls = Rc::new(Calls::stopping_after(0));
-    let stop = poll_fn(|_| {
-        if calls.streamed.get() < 100 {
-            Poll::Pending
-        } else {
-            Poll::Ready(())
-        }
-    });
     let mut listener = Sockets(Some([further].into()));
     let given_back = Server::serve(
         &mut listener,
         &mut Stopping(calls.clone()),
         vec![Connection::new(streaming)],
         FdLimit::with_max_fds(0),
-        stop,
+        calls.have_streamed(100),
     )
     .await
     .unwrap();
@@ -655,6 +651,46 @@ async fn fds_of_a_call_make_room_for_those_of_the_next_client() {
     .await
     .unwrap();
     assert_eq!(calls.counted.get(), 3);
+}
+
+#[cfg(feature = "std")]
+#[tokio::test]
+async fn fds_that_clients_dont_read_take_the_room_of_connections() {
+    let calls = Rc::new(Calls::stopping_after(3));
+    let served = Server::serve(
+        &mut Sockets(None),
+        &mut Stopping(calls.clone()),
+        (0..3).map(|_| never_reading()).collect(),
+        // Besides the connections, this has room for the file descriptors of two replies.
+        FdLimit::with_max_fds(16),
+        calls.stop.raised(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.handled.get(), 3);
+    assert_eq!(served.len(), 2);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn replies_with_fds_let_the_task_run_its_other_futures() {
+    // The server always has a reply with a file to send to each of two clients. It sends these even
+    // while the runtime has its writes wait until other tasks have run, so it yields after each
+    // rather than go on with the other client, which would keep those tasks from running.
+    let stream: &[u8] = b"{\"method\":\"org.example.StreamFiles\",\"more\":true}\0";
+    let connections = [stream; 2].map(|stream| {
+        Connection::new(MockSocket::with_reads(&[stream], Vec::new()).waiting_for_other_tasks())
+    });
+    let calls = Rc::new(Calls::stopping_after(0));
+    let server = Server::new(Sockets(None), Stopping(calls.clone())).with_connections(connections);
+
+    let mut run = pin!(server.run_until(calls.have_streamed(20)));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut num_polls = 1;
+    while run.as_mut().poll(&mut cx).is_pending() {
+        num_polls += 1;
+    }
+    assert!(num_polls >= 20, "20 replies in {num_polls} polls");
 }
 
 #[tokio::test]
@@ -950,6 +986,19 @@ impl Calls {
             stop: Flag::default(),
         }
     }
+
+    // Completes when it's polled after the endless streams gave `num` replies.
+    #[cfg(feature = "std")]
+    async fn have_streamed(&self, num: usize) {
+        poll_fn(|_| {
+            if self.streamed.get() < num {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await
+    }
 }
 
 // The connection of a client that makes a `Count` call along with five file descriptors, and
@@ -962,9 +1011,20 @@ pub(super) fn sending_fds() -> Connection<MockSocket> {
     Connection::new(MockSocket::with_reads(reads, vec![fds]))
 }
 
-// Counts the calls that it handles, closing the file descriptors that come with them, streams
-// replies that never come, a single one that raises the stop, or one after the other without end,
-// and parks the upgraded connections.
+// The connection of a client that makes a `Files` call and never reads the reply.
+#[cfg(feature = "std")]
+pub(super) fn never_reading() -> Connection<MockSocket> {
+    let reads: &[&[u8]] = &[b"{\"method\":\"org.example.Files\"}\0"];
+    let socket = MockSocket::with_reads(reads, Vec::new())
+        .staying_open()
+        .stalling_after(0);
+
+    Connection::new(socket)
+}
+
+// Counts the calls that it handles, closing the file descriptors that come with them, replies with
+// three file descriptors, streams replies that never come, a single one that raises the stop, or
+// one after the other without end, with a file each or without, and parks the upgraded connections.
 #[derive(Debug)]
 pub(super) struct Stopping(pub(super) Rc<Calls>);
 
@@ -973,12 +1033,18 @@ pub(super) struct Stopping(pub(super) Rc<Calls>);
 pub(super) enum StoppingMethod {
     #[serde(rename = "org.example.Count")]
     Count,
+    #[cfg(feature = "std")]
+    #[serde(rename = "org.example.Files")]
+    Files,
     #[serde(rename = "org.example.Stream")]
     Stream,
     #[serde(rename = "org.example.StreamAndStop")]
     StreamAndStop,
     #[serde(rename = "org.example.StreamEndlessly")]
     StreamEndlessly,
+    #[cfg(feature = "std")]
+    #[serde(rename = "org.example.StreamFiles")]
+    StreamFiles,
     #[serde(rename = "org.example.Upgrade")]
     Upgrade,
 }
@@ -1018,9 +1084,17 @@ impl Service<MockSocket> for Stopping {
 
                 MethodReply::Single(None)
             }
+            #[cfg(feature = "std")]
+            StoppingMethod::Files => {
+                let files = (0..3).map(|_| file().into()).collect();
+
+                return (MethodReply::Single(None), files);
+            }
             StoppingMethod::Stream => MethodReply::Multi(Replies::None),
             StoppingMethod::StreamAndStop => MethodReply::Multi(Replies::Stop(calls.clone())),
             StoppingMethod::StreamEndlessly => MethodReply::Multi(Replies::Endless(calls.clone())),
+            #[cfg(feature = "std")]
+            StoppingMethod::StreamFiles => MethodReply::Multi(Replies::Files(calls.clone())),
             StoppingMethod::Upgrade => MethodReply::Upgrade(None, Parked(calls.clone())),
         };
 
@@ -1040,12 +1114,17 @@ pub(super) enum Replies {
     Stop(Rc<Calls>),
     // One whenever the stream is polled, which the calls count.
     Endless(Rc<Calls>),
+    // The same, each with a file.
+    #[cfg(feature = "std")]
+    Files(Rc<Calls>),
 }
 
 impl futures_util::Stream for Replies {
     type Item = ReplyStreamItem<(), Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        #[cfg(feature = "std")]
+        let mut fds = Vec::new();
         match &*self {
             Self::None => return Poll::Pending,
             Self::Stop(calls) => {
@@ -1053,11 +1132,16 @@ impl futures_util::Stream for Replies {
                 *self = Self::None;
             }
             Self::Endless(calls) => calls.streamed.set(calls.streamed.get() + 1),
+            #[cfg(feature = "std")]
+            Self::Files(calls) => {
+                calls.streamed.set(calls.streamed.get() + 1);
+                fds.push(file().into());
+            }
         }
         let reply = Ok(Reply::new(None).set_continues(Some(true)));
 
         #[cfg(feature = "std")]
-        return Poll::Ready(Some((reply, Vec::new())));
+        return Poll::Ready(Some((reply, fds)));
         #[cfg(not(feature = "std"))]
         return Poll::Ready(Some(reply));
     }

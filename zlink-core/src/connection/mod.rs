@@ -72,7 +72,8 @@
 //!   the server set it (see `TakeOver`). Clients leave their sockets as they are, as whether a
 //!   client expects file descriptors changes from call to call.
 //! * A server closes the connection of a client that sends more file descriptors than it has room
-//!   for, so that its clients can't use up those of the process (see `Server::run`).
+//!   for, or leaves that many unread, so that its clients can't use up those of the process (see
+//!   `Server::run`).
 //! * A method that takes file descriptors has to cope with a call that comes with the wrong number
 //!   of them, and should answer it with the `org.varlink.service.InvalidParameter` error (see
 //!   [`interface`]).
@@ -890,6 +891,34 @@ where
             #[cfg(feature = "std")]
             fds,
         )
+    }
+
+    /// Flush the connection, as [`Connection::flush`] does, for the server that serves it (see
+    /// [`WriteConnection::flush_to_client`]).
+    #[cfg(feature = "server")]
+    pub(crate) async fn flush_to_client(&mut self) -> Result<()> {
+        self.read.fail_if_broken()?;
+        self.write.flush_to_client().await
+    }
+
+    /// Have `usage` count the file descriptors that the connection takes up from now on, those that
+    /// it has already included, even if they go over the limit.
+    ///
+    /// The connection receives nothing after a message whose file descriptors go over the limit.
+    #[cfg(feature = "server")]
+    pub(crate) fn set_fd_usage(&mut self, usage: FdUsage) {
+        #[cfg(feature = "std")]
+        self.write.set_fd_usage(usage.of_other_half());
+        self.read.set_fd_usage(usage);
+    }
+
+    /// Stop counting the file descriptors of the replies, and take what counts the others that the
+    /// connection takes up. The connection has no limit then.
+    #[cfg(feature = "server")]
+    pub(crate) fn take_fd_usage(&mut self) -> Option<FdUsage> {
+        #[cfg(feature = "std")]
+        let _ = self.write.take_fd_usage();
+        self.read.take_fd_usage()
     }
 
     /// Wait until the peer leaves, while we have nothing to send to it, and return whether it did.

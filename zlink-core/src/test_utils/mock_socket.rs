@@ -9,7 +9,11 @@ use crate::connection;
 use crate::connection::socket::{ReadHalf, ReadResult, Socket, WriteHalf};
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
-use core::cell::RefCell;
+use core::{
+    cell::{Cell, RefCell},
+    future::poll_fn,
+    pin::pin,
+};
 #[cfg(feature = "std")]
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
@@ -148,6 +152,16 @@ impl MockSocket {
     /// that checks whether it can write even if there is nothing to flush.
     pub fn waiting_to_flush_again(mut self) -> Self {
         self.write.waits_to_flush_again = true;
+
+        self
+    }
+
+    /// Have each write wait first, waking its task at once, as one does on some runtimes if the
+    /// task did a lot of I/O in a row. An unconstrained one doesn't (std only, see
+    /// [`WriteHalf::unconstrained`]).
+    #[cfg(feature = "std")]
+    pub fn waiting_for_other_tasks(mut self) -> Self {
+        self.write.waits_for_other_tasks = true;
 
         self
     }
@@ -306,6 +320,9 @@ pub struct MockWriteHalf {
     /// Whether a flush waits once `flushed` is set.
     waits_to_flush_again: bool,
     flushed: bool,
+    /// Whether each write waits first, unless it's unconstrained.
+    #[cfg(feature = "std")]
+    waits_for_other_tasks: bool,
     #[cfg(feature = "std")]
     fds_written: RefCell<Vec<Vec<OwnedFd>>>,
     /// The numbers of the file descriptors of each list of `fds_written`, as they were written.
@@ -328,6 +345,8 @@ impl MockWriteHalf {
             stalls: false,
             waits_to_flush_again: false,
             flushed: false,
+            #[cfg(feature = "std")]
+            waits_for_other_tasks: false,
             #[cfg(feature = "std")]
             fds_written: RefCell::new(Vec::new()),
             #[cfg(feature = "std")]
@@ -412,6 +431,11 @@ impl WriteHalf for MockWriteHalf {
             &crate::connection::PassedCredentials,
         >,
     ) -> crate::Result<usize> {
+        #[cfg(feature = "std")]
+        if self.waits_for_other_tasks && !UNCONSTRAINED.get() {
+            wait_once().await;
+        }
+
         let len = match self.chunk {
             Some(chunk) => {
                 if self.room == 0 {
@@ -471,6 +495,28 @@ impl WriteHalf for MockWriteHalf {
 
         Ok(())
     }
+
+    #[cfg(feature = "std")]
+    async fn unconstrained<F>(write: F) -> F::Output
+    where
+        F: Future,
+    {
+        let mut write = pin!(write);
+        poll_fn(|cx| {
+            UNCONSTRAINED.set(true);
+            let written = write.as_mut().poll(cx);
+            UNCONSTRAINED.set(false);
+
+            written
+        })
+        .await
+    }
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Whether the write that is polled is unconstrained.
+    static UNCONSTRAINED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Wait once, waking the task at once, as a write does for room in a socket that its peer makes

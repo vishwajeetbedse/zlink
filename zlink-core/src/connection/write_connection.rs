@@ -1,12 +1,24 @@
 //! Contains connection related API.
 
 use core::fmt::Debug;
+#[cfg(all(feature = "std", target_os = "macos"))]
+use std::os::fd::RawFd;
+#[cfg(all(feature = "std", any(feature = "server", target_os = "macos")))]
+use std::os::fd::{AsFd, AsRawFd};
 
+#[cfg(all(feature = "std", target_os = "macos"))]
+use alloc::collections::BTreeMap;
+#[cfg(all(feature = "std", feature = "server"))]
+use alloc::collections::BTreeSet;
 #[cfg(feature = "std")]
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+#[cfg(all(feature = "std", feature = "server"))]
+use futures_util::FutureExt;
 use serde::Serialize;
 
+#[cfg(all(feature = "std", feature = "server"))]
+use super::FdUsage;
 use super::{BUFFER_SIZE, Call, MAX_BUFFER_SIZE, Reply, socket::WriteHalf};
 use crate::{
     call::{NO_METHOD, has_method},
@@ -43,6 +55,11 @@ pub struct WriteConnection<Write: WriteHalf> {
     id: usize,
     #[cfg(feature = "std")]
     pending_fds: VecDeque<MessageFds>,
+    // Counts the first of `pending_fds`, which wait for the peer to make room for them, if a
+    // server serves the connection. It leaves out those that were queued since, which may go at
+    // once. On macOS, it also counts `held_sockets`, and those that a flush is about to add.
+    #[cfg(all(feature = "std", feature = "server"))]
+    fd_usage: Option<FdUsage>,
     #[cfg(all(feature = "std", target_os = "linux"))]
     credentials: Option<crate::connection::PassedCredentials>,
     // The sockets sent that the peer may not have received yet. The kernel of macOS takes a socket
@@ -50,9 +67,10 @@ pub struct WriteConnection<Write: WriteHalf> {
     // Whenever a Unix socket is closed, by any process, it looks for such sockets and shuts them
     // down, which loses what there was to read from them. It leaves files of other kinds alone.
     // `Connection::call_method` closes them when a reply to its call tells that the peer has
-    // received them.
+    // received them. They are here by the numbers of their file descriptors, so that one that
+    // several messages share is here only once.
     #[cfg(all(feature = "std", target_os = "macos"))]
-    pub(super) held_sockets: Vec<Fd<'static>>,
+    pub(super) held_sockets: BTreeMap<RawFd, Fd<'static>>,
     // The calls queued that get replies (see `ReadConnection::num_answered_calls`).
     pub(super) calls: QueuedCalls,
 }
@@ -67,10 +85,12 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             written: 0,
             #[cfg(feature = "std")]
             pending_fds: VecDeque::new(),
+            #[cfg(all(feature = "std", feature = "server"))]
+            fd_usage: None,
             #[cfg(all(feature = "std", target_os = "linux"))]
             credentials: None,
             #[cfg(all(feature = "std", target_os = "macos"))]
-            held_sockets: Vec::new(),
+            held_sockets: BTreeMap::new(),
             calls: QueuedCalls::default(),
         }
     }
@@ -226,6 +246,11 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     /// the next flush or send writes it first. The same goes for the bytes the socket has buffered
     /// (see [`WriteHalf::flush`]): the next flush or send sends them out.
     pub async fn flush(&mut self) -> crate::Result<()> {
+        // We hold on to the sockets that we send, so a server sends none that it has no room for.
+        #[cfg(all(feature = "std", feature = "server", target_os = "macos"))]
+        if self.fd_usage.is_some() {
+            self.count_fds(self.num_fds(Fd::is_socket))?;
+        }
         while self.written < self.buffer.len() {
             self.write_next().await?;
         }
@@ -276,6 +301,47 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     #[cfg(all(feature = "std", target_os = "linux"))]
     pub fn set_credentials(&mut self, credentials: Option<crate::connection::PassedCredentials>) {
         self.credentials = credentials;
+    }
+
+    /// Flush the connection, as [`WriteConnection::flush`] does, for the server that serves it.
+    ///
+    /// While the client has yet to make room for them, the file descriptors that are left to write
+    /// count towards the limit of the server. The flush fails if they go over it. If the returned
+    /// future is dropped before it completes, they count until a later flush writes them.
+    ///
+    /// If the client has room for them, they go at once, even if the runtime has the next write of
+    /// the task wait until other tasks have run. So once this completes, let those tasks run.
+    #[cfg(feature = "server")]
+    pub(super) async fn flush_to_client(&mut self) -> crate::Result<()> {
+        #[cfg(feature = "std")]
+        if !self.pending_fds.is_empty() {
+            if let Some(flushed) = self.flush().now_or_never() {
+                return flushed;
+            }
+            // The client may still have room, as some runtimes also have a task that did a lot of
+            // I/O in a row wait with its next write.
+            if let Some(flushed) = Write::unconstrained(self.flush()).now_or_never() {
+                return flushed;
+            }
+            self.count_fds(self.num_fds(|_| true))?;
+        }
+
+        self.flush().await
+    }
+
+    /// Have `usage` count the file descriptors of the messages from now on, as
+    /// [`WriteConnection::flush_to_client`] says. It counts those that the connection has already,
+    /// even if they go over the limit.
+    #[cfg(all(feature = "std", feature = "server"))]
+    pub(super) fn set_fd_usage(&mut self, mut usage: FdUsage) {
+        usage.set(self.num_fds(|_| true));
+        self.fd_usage = Some(usage);
+    }
+
+    /// Take what counts the file descriptors of the messages, which have no limit then.
+    #[cfg(all(feature = "std", feature = "server"))]
+    pub(super) fn take_fd_usage(&mut self) -> Option<FdUsage> {
+        self.fd_usage.take()
     }
 
     /// A connection that writes `data` first, along with `fds`, the file descriptors of its
@@ -413,13 +479,68 @@ impl<Write: WriteHalf> WriteConnection<Write> {
                     .pop_front()
                     .into_iter()
                     .flat_map(|msg| msg.fds)
-                    .filter(|fd| zocket::socket_type(fd).is_ok()),
+                    .filter(Fd::is_socket)
+                    .map(|fd| (fd.as_fd().as_raw_fd(), fd)),
             );
             #[cfg(not(target_os = "macos"))]
             self.pending_fds.pop_front();
+            #[cfg(feature = "server")]
+            self.uncount_sent_fds();
         }
 
         Ok(())
+    }
+
+    // Counts `num` of the file descriptors of the messages towards the limit of the server, unless
+    // it counts as many already. This fails if they go over it.
+    #[cfg(all(feature = "std", feature = "server"))]
+    fn count_fds(&mut self, num: usize) -> crate::Result<()> {
+        let Some(usage) = &mut self.fd_usage else {
+            return Ok(());
+        };
+        // Those that an earlier flush counted keep their room, even if the clients of the user can
+        // take up less now.
+        if num > usage.num() && !usage.add(num - usage.num()) {
+            debug!(
+                "connection {}: there's no room for the {} file descriptors of its replies",
+                self.id, num
+            );
+
+            return Err(std::io::Error::from_raw_os_error(libc::EMFILE).into());
+        }
+
+        Ok(())
+    }
+
+    // Stops counting the file descriptors that went, which counted if they had to wait. Those that
+    // we hold on to go on counting.
+    #[cfg(all(feature = "std", feature = "server"))]
+    fn uncount_sent_fds(&mut self) {
+        // Usually none count, as most go at once.
+        let Some(mut usage) = self.fd_usage.take_if(|usage| usage.num() > 0) else {
+            return;
+        };
+        usage.set(usage.num().min(self.num_fds(|_| true)));
+        self.fd_usage = Some(usage);
+    }
+
+    // The number of file descriptors that the messages take up: of those that are left to write,
+    // the ones that `counts` picks, and on macOS the sockets that we sent, which we hold on to. One
+    // that several messages share takes up one.
+    #[cfg(all(feature = "std", feature = "server"))]
+    fn num_fds(&self, counts: impl Fn(&Fd<'static>) -> bool) -> usize {
+        let pending = self.pending_fds.iter().flat_map(|msg| &msg.fds);
+        #[cfg(target_os = "macos")]
+        let pending = pending.filter(|fd| !self.held_sockets.contains_key(&fd.as_fd().as_raw_fd()));
+        let pending: BTreeSet<_> = pending
+            .filter(|fd| counts(fd))
+            .map(|fd| fd.as_fd().as_raw_fd())
+            .collect();
+        let num = pending.len();
+        #[cfg(target_os = "macos")]
+        let num = num + self.held_sockets.len();
+
+        num
     }
 }
 

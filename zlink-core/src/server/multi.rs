@@ -212,7 +212,7 @@ where
                 Make::Service::take_in(&mut conn);
                 // The server serves these even if they go over the limit.
                 let usage = limit.new_usage(conn.read().peer_user());
-                conn.read_mut().set_fd_usage(usage);
+                conn.set_fd_usage(usage);
 
                 Slot::Writing {
                     conn,
@@ -338,7 +338,7 @@ where
                 Some(Ok(Some(mut conn))) => {
                     let mut usage = limit.new_usage(conn.read().peer_user());
                     if usage.add(FdUsage::CONNECTION) {
-                        conn.read_mut().set_fd_usage(usage);
+                        conn.set_fd_usage(usage);
                         Make::Service::take_in(&mut conn);
                         let service = make_service.make_service(&mut conn);
                         slots.push(Slot::Reading { conn, service });
@@ -606,7 +606,8 @@ where
                     let written = if stopped {
                         poll_once(conn.flush()).await
                     } else {
-                        Some(conn.flush().await)
+                        // This ends the turn, and other tasks can run before the next round.
+                        Some(conn.flush_to_client().await)
                     };
                     if let Some(Err(e)) = written {
                         warn!("Error writing to client {}: {:?}", conn.id(), e);
@@ -636,7 +637,7 @@ where
                         NextStep::Upgrade(state) if !stopped => {
                             let id = conn.id();
                             trace!("Client {} upgraded, handing over its socket", id);
-                            let usage = conn.read_mut().take_fd_usage();
+                            let usage = conn.take_fd_usage();
                             let taking_over = Box::pin(take_over(state, Upgraded::new(conn)));
                             *self = Slot::Upgraded {
                                 id,
@@ -721,7 +722,7 @@ where
     fn into_reading(self) -> Option<(Connection<Sock>, Service)> {
         match self {
             Slot::Reading { mut conn, service } => {
-                conn.read_mut().take_fd_usage();
+                conn.take_fd_usage();
 
                 Some((conn, service))
             }
@@ -785,7 +786,7 @@ mod tests {
 
     use super::*;
     #[cfg(feature = "std")]
-    use crate::server::tests::sending_fds;
+    use crate::server::tests::{never_reading, sending_fds};
     use crate::{
         Call,
         connection::PeerInfo,
@@ -848,7 +849,7 @@ mod tests {
         // The call under way got its reply before the server stopped.
         assert_eq!(conn.write().write_half().written_data(), b"{}\0");
         // The limit of the server doesn't apply to the connection any more.
-        assert!(conn.read_mut().take_fd_usage().is_none());
+        assert!(conn.take_fd_usage().is_none());
 
         // Another server serves the connection on with its service, starting with the call that
         // the first one read, and makes no service for it.
@@ -1102,6 +1103,26 @@ mod tests {
         let limit = FdLimit::with_max_fds(16);
         server.serve(limit, core::future::pending()).await.unwrap();
         assert_eq!(calls.counted.get(), 3);
+    }
+
+    #[cfg(feature = "std")]
+    #[tokio::test]
+    async fn fds_that_clients_dont_read_take_the_room_of_connections() {
+        let calls = Rc::new(Calls::stopping_after(3));
+        let connections = (0..3).map(|_| (never_reading(), Stopping(calls.clone())));
+        // The server accepts one of these before it handles the calls, and the other one once the
+        // replies wait.
+        let further = (0..2).map(|_| MockSocket::with_responses(&[]).staying_open());
+        let server = MultiServer::new(
+            Sockets(Some(further.collect())),
+            |_: &mut Connection<MockSocket>| Stopping(calls.clone()),
+        )
+        .with_connections(connections);
+        // Besides three connections, this has room for the file descriptors of two replies.
+        let limit = FdLimit::with_max_fds(16);
+        let stopped = server.serve(limit, calls.stop.raised()).await.unwrap();
+        assert_eq!(calls.handled.get(), 3);
+        assert_eq!(stopped.connections.len(), 3);
     }
 
     #[tokio::test]
