@@ -158,13 +158,16 @@ The examples and tests in the zlink repository all follow this pattern.
 
 ### How many clients a server serves
 
-A server limits the number of connections that it serves at once, so that clients can't use up the
-file descriptors of the process when they connect. It closes the connections of further clients,
-which can connect again once others leave.
+A server limits how many of the file descriptors of the process its clients can take up, so that
+they can't use them all up. Each connection counts as two. Each file descriptor that a client
+[sends along with a call](#passing-file-descriptors) counts as one until the method returns, or
+until its stream of replies ends. The server closes the connections that go over the limit: further
+clients can connect again once others leave.
 
-The limit is three eighths of the number of file descriptors that the process can have open
-(`RLIMIT_NOFILE`). That number is usually 1024 on Linux, which makes 384 connections. If your
-service has more clients at once, raise `RLIMIT_NOFILE` before you run the server, for example with
+The process can have as many file descriptors open as `RLIMIT_NOFILE` says, which is usually 1024 on
+Linux. All clients together can take up three quarters of these: 768, or 384 connections if the
+clients send no file descriptors. If your service has more clients at once, or gets many file
+descriptors from them, raise `RLIMIT_NOFILE` before you run the server, for example with
 `LimitNOFILE=` in the systemd unit of the service.
 
 ## Service state: mutable, without locks
