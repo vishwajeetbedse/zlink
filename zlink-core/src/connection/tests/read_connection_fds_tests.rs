@@ -11,7 +11,7 @@ use crate::connection::FdLimit;
 use crate::{
     Call,
     connection::{
-        Connection,
+        Connection, Uid,
         read_connection::{PendingFds, ReadConnection},
         rewind::Rewind,
         socket::{ReadHalf, ReadResult, Socket},
@@ -551,7 +551,7 @@ async fn upgrade_keeps_the_fds_of_what_follows_its_reply() {
 #[cfg(feature = "server")]
 #[tokio::test]
 async fn fds_of_a_call_count_until_the_service_is_done_with_it() {
-    let limit = FdLimit::with_max_fds(16);
+    let mut limit = FdLimit::with_max_fds(16);
     assert_eq!(limit.room(), 12);
     let reads = [
         (call(1)[..10].to_vec(), vec![fd(), fd(), fd()]),
@@ -561,7 +561,7 @@ async fn fds_of_a_call_count_until_the_service_is_done_with_it() {
     ];
     let mut conn = receiving(ScriptedReadHalf(reads.into()));
     // The connection itself takes up two.
-    conn.set_fd_usage(limit.new_usage());
+    conn.set_fd_usage(limit.new_usage(None));
     assert_eq!(limit.room(), 10);
 
     conn.fill().await.unwrap();
@@ -590,13 +590,13 @@ async fn fds_of_a_call_count_until_the_service_is_done_with_it() {
 #[cfg(feature = "server")]
 #[tokio::test]
 async fn call_whose_fds_go_over_the_limit_fails() {
-    let limit = FdLimit::with_max_fds(16);
+    let mut limit = FdLimit::with_max_fds(16);
     let (sent, kept) = UnixStream::pair().unwrap();
     let mut fds: Vec<_> = (0..10).map(|_| fd()).collect();
     fds.push(sent.into());
     let reads = [(call(1), fds), (call(2), vec![])];
     let mut conn = receiving(ScriptedReadHalf(reads.into()));
-    conn.set_fd_usage(limit.new_usage());
+    conn.set_fd_usage(limit.new_usage(None));
 
     let error = conn.receive_call::<TestMethod>().await.unwrap_err();
     let crate::Error::Io(error) = error else {
@@ -613,17 +613,26 @@ async fn call_whose_fds_go_over_the_limit_fails() {
 #[cfg(feature = "server")]
 #[tokio::test]
 async fn fds_that_a_connection_has_already_count() {
-    let limit = FdLimit::with_max_fds(16);
+    let mut limit = FdLimit::with_max_fds(16);
     let reads = [(call(1), (0..20).map(|_| fd()).collect())];
     let mut conn = receiving(ScriptedReadHalf(reads.into()));
     conn.fill().await.unwrap();
 
-    conn.set_fd_usage(limit.new_usage());
+    conn.set_fd_usage(limit.new_usage(None));
     assert_eq!(limit.room(), 0);
     let (_, fds) = conn.receive_call::<TestMethod>().await.unwrap();
     assert_eq!(fds.len(), 20);
     conn.count_fds();
     assert_eq!(limit.room(), 10);
+}
+
+/// The clients whose user their sockets fail to tell are taken for those of a single user, which
+/// is none that a client can have.
+#[cfg(feature = "server")]
+#[test]
+fn clients_whose_user_is_unknown_count_as_those_of_one() {
+    let conn = ReadConnection::new(UnknownUser, 0);
+    assert_eq!(conn.peer_user(), Some(u32::MAX));
 }
 
 /// A read without file descriptors returns the data alone, and closes the file descriptors that
@@ -678,6 +687,15 @@ fn rewind_sets_whether_the_socket_passes_fds() {
         let ((socket, _), _) = read.into_parts();
         assert_eq!(socket.0.get(), Some(pass));
     }
+}
+
+/// It also tells the user of the peer, as the socket does.
+#[test]
+fn rewind_tells_the_user_of_the_peer() {
+    let uid = Uid::from_raw(1000);
+    let (read, _) = MockSocket::with_responses(&[]).with_peer_uid(uid).split();
+    let read = Rewind::new(read, Vec::new(), VecDeque::new());
+    assert_eq!(read.peer_uid().unwrap(), Some(uid));
 }
 
 /// A connection reading from `read` that receives file descriptors.
@@ -748,5 +766,21 @@ impl ReadHalf for PassFds {
         self.0.set(Some(pass));
 
         Ok(())
+    }
+}
+
+/// A read half that fails to tell the user of the peer, and reads nothing.
+#[cfg(feature = "server")]
+#[derive(Debug)]
+struct UnknownUser;
+
+#[cfg(feature = "server")]
+impl ReadHalf for UnknownUser {
+    async fn read(&mut self, _buf: &mut [u8]) -> crate::Result<ReadResult> {
+        Ok(ReadResult::new(0))
+    }
+
+    fn peer_uid(&self) -> crate::Result<Option<Uid>> {
+        Err(crate::Error::SocketRead)
     }
 }

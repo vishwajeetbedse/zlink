@@ -8,7 +8,7 @@ mod creds_utils;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use tempfile::TempDir;
-use zlink::Listener;
+use zlink::{Listener, connection::socket::ReadHalf};
 
 #[cfg(all(feature = "smol", not(feature = "tokio")))]
 use zlink::smol::unix;
@@ -35,6 +35,10 @@ async fn peer_credentials_unix_socket() {
     });
 
     let mut connection = listener.accept().await.unwrap().unwrap();
+
+    // The read half tells the user alone.
+    let uid = connection.read().read_half().peer_uid().unwrap();
+    assert_eq!(uid, Some(creds_utils::own_uid()));
 
     // Get peer credentials.
     let creds = connection.peer_credentials().await.unwrap();

@@ -2,7 +2,10 @@
 use crate::unix_utils::{self, SocketRole};
 use crate::{
     Result,
-    connection::socket::{self, Socket},
+    connection::{
+        Uid,
+        socket::{self, Socket},
+    },
 };
 use std::os::{
     fd::{AsFd, BorrowedFd},
@@ -125,6 +128,10 @@ impl socket::ReadHalf for ReadHalf {
     #[cfg(target_os = "linux")]
     fn set_pass_fds(&self, pass: bool) -> Result<()> {
         unix_utils::set_pass_fds(self, pass).map_err(Into::into)
+    }
+
+    fn peer_uid(&self) -> Result<Option<Uid>> {
+        crate::unix_utils::peer_uid(self).map_err(Into::into)
     }
 }
 

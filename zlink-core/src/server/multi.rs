@@ -191,7 +191,7 @@ where
     /// Run the server until `stop` completes, as [`MultiServer::run_until`] does, within `limit`.
     async fn serve<Stop>(
         self,
-        limit: FdLimit,
+        mut limit: FdLimit,
         stop: Stop,
     ) -> crate::Result<MultiStopped<Listener, Make>>
     where
@@ -211,7 +211,8 @@ where
             .map(|(mut conn, service)| {
                 Make::Service::take_in(&mut conn);
                 // The server serves these even if they go over the limit.
-                conn.read_mut().set_fd_usage(limit.new_usage());
+                let usage = limit.new_usage(conn.read().peer_user());
+                conn.read_mut().set_fd_usage(usage);
 
                 Slot::Writing {
                     conn,
@@ -335,7 +336,7 @@ where
             // What the round accepted is taken care of whether `stop` cut it short or not.
             match accepted {
                 Some(Ok(Some(mut conn))) => {
-                    let mut usage = limit.new_usage();
+                    let mut usage = limit.new_usage(conn.read().peer_user());
                     if usage.add(FdUsage::CONNECTION) {
                         conn.read_mut().set_fd_usage(usage);
                         Make::Service::take_in(&mut conn);
@@ -1058,6 +1059,32 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(gate.passed.get(), 1);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn clients_of_one_user_leave_room_for_those_of_others() {
+        let calls = Rc::new(Calls::stopping_after(1));
+        let server = MultiServer::new(
+            Sockets::of_users(&[1, 1, 1, 1, 1, 1, 2, 2, 3]),
+            |_: &mut Connection<MockSocket>| Stopping(calls.clone()),
+        );
+        // This has room for six connections.
+        let limit = FdLimit::with_max_fds(16);
+        let mut run = pin!(server.serve(limit, calls.stop.raised()));
+        let mut cx = Context::from_waker(Waker::noop());
+        let stopped = (0..1000)
+            .find_map(|_| match run.as_mut().poll(&mut cx) {
+                Poll::Ready(stopped) => Some(stopped.unwrap()),
+                Poll::Pending => None,
+            })
+            .expect("the server refused the only client of the last user");
+        let users: Vec<_> = stopped
+            .connections
+            .iter()
+            .filter_map(|(conn, _)| conn.read().peer_user())
+            .collect();
+        assert_eq!(users, [1, 1, 1, 1, 2, 3]);
     }
 
     #[cfg(feature = "std")]

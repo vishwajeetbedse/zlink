@@ -89,6 +89,20 @@ pub trait ReadHalf: core::fmt::Debug {
     fn set_pass_fds(&self, _pass: bool) -> crate::Result<()> {
         Ok(())
     }
+
+    /// The user of the peer, if the peer has one that the socket can tell.
+    ///
+    /// The servers call this for each connection, so that the clients of one user can't use up all
+    /// that a server has room for (see `Server::run`). If it fails for some clients, they share
+    /// what a single user can take up.
+    ///
+    /// The default is `None`, for sockets that can't tell, such as those over TCP. Implementations
+    /// for Unix domain sockets can use the hidden `zlink_core::unix_utils::peer_uid` helper, which
+    /// has the user that the peer ran as when it connected.
+    #[cfg(feature = "std")]
+    fn peer_uid(&self) -> crate::Result<Option<super::Uid>> {
+        Ok(None)
+    }
 }
 
 /// The write half of a socket.
@@ -215,6 +229,9 @@ pub trait FetchPeerCredentials {
 /// Implementing this trait signals that the type is a Unix Domain Socket (UDS) where credentials
 /// fetching through a file descriptor will work correctly. [`FetchPeerCredentials`] is implemented
 /// for all types that implement this trait.
+///
+/// The read half of such a socket should implement [`ReadHalf::peer_uid`] too, so that a server can
+/// tell the clients of one user from those of others.
 #[cfg(feature = "std")]
 pub trait UnixSocket: AsFd {}
 

@@ -109,6 +109,11 @@ where
     fn set_pass_fds(&self, pass: bool) -> crate::Result<()> {
         self.socket.set_pass_fds(pass)
     }
+
+    #[cfg(feature = "std")]
+    fn peer_uid(&self) -> crate::Result<Option<super::Uid>> {
+        self.socket.peer_uid()
+    }
 }
 
 impl<Read> Rewind<Read> {

@@ -112,17 +112,23 @@ where
     /// streams its replies, or upgrades the connection to another protocol, it counts until the
     /// stream or that protocol ends.
     ///
+    /// All clients together can take up three quarters of the file descriptors that the process
+    /// can have open (`RLIMIT_NOFILE`) when the server starts to run. The clients of one user can
+    /// take up three quarters of what those of the other users leave, so that they can't keep the
+    /// others out. That doesn't apply to clients whose sockets don't tell their users, such as
+    /// those over TCP, and a user with several user IDs, such as subordinate ones, counts as
+    /// several users.
+    ///
+    /// `RLIMIT_NOFILE` is usually 1024 on Linux. This makes 384 connections if the clients send no
+    /// file descriptors, and 288 if they are all of one user. If your service has more clients at
+    /// once, or gets many file descriptors from them, raise `RLIMIT_NOFILE` before you run the
+    /// server.
+    ///
     /// The server closes the connections that go over the limit, as the Varlink specification
     /// recommends: those of further clients until others leave, and that of a client that sends
     /// more file descriptors than there's room for. It may also refuse a client right after
-    /// another one left, as it may not know that yet.
-    ///
-    /// The limit is three quarters of the number of file descriptors that the process can have
-    /// open (`RLIMIT_NOFILE`) when the server starts to run. That number is usually 1024 on Linux,
-    /// which makes 384 connections, if the clients send none. If your service has more clients at
-    /// once, or gets many file descriptors from them, raise `RLIMIT_NOFILE` before you run the
-    /// server. The connections that you give to the server count too, but it serves all of them
-    /// (see [`Server::with_connections`]).
+    /// another one left, as it may not know that yet. The connections that you give to the server
+    /// count too, but it serves all of them (see [`Server::with_connections`]).
     ///
     /// The limit doesn't count the file descriptors that your service opens, those that it receives
     /// over an upgraded connection or keeps once a method is done, or those of other servers in the
@@ -215,7 +221,7 @@ where
         listener: &mut Listener,
         service: &mut Service,
         connections: Vec<Connection<Listener::Socket>>,
-        limit: FdLimit,
+        mut limit: FdLimit,
         stop: Stop,
     ) -> crate::Result<Vec<Connection<Listener::Socket>>>
     where
@@ -241,7 +247,8 @@ where
         for mut conn in connections {
             Service::take_in(&mut conn);
             // The server serves these even if they go over the limit.
-            conn.read_mut().set_fd_usage(limit.new_usage());
+            let usage = limit.new_usage(conn.read().peer_user());
+            conn.read_mut().set_fd_usage(usage);
             // What the connection still has to write goes before its next method call.
             let writing = write_rest(Box::new(conn), NextStep::Receive, &give_back);
             background.push(Box::pin(maybe_done(writing)));
@@ -346,7 +353,8 @@ where
                     match conn? {
                         Some(mut conn) => {
                             Service::take_in(&mut conn);
-                            accepted = Some((Box::new(conn), limit.new_usage()));
+                            let usage = limit.new_usage(conn.read().peer_user());
+                            accepted = Some((Box::new(conn), usage));
                             // That's one more than the reads get in a row, so that the reply
                             // streams get one too.
                             turns_left = MAX_READS_IN_A_ROW + 1;

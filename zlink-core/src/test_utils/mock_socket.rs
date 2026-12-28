@@ -96,6 +96,8 @@ impl MockSocket {
                 reads_without_fds: Vec::new(),
                 waits: false,
                 stays_open: false,
+                #[cfg(feature = "std")]
+                peer_uid: None,
             },
             write: MockWriteHalf::new(),
         }
@@ -113,6 +115,15 @@ impl MockSocket {
     /// nothing more, rather than report that the peer closed it.
     pub fn staying_open(mut self) -> Self {
         self.read.stays_open = true;
+
+        self
+    }
+
+    /// Have the read half tell that the peer runs as the user `uid`, rather than that it has no
+    /// user (std only).
+    #[cfg(feature = "std")]
+    pub fn with_peer_uid(mut self, uid: connection::Uid) -> Self {
+        self.read.peer_uid = Some(uid);
 
         self
     }
@@ -171,6 +182,8 @@ pub struct MockReadHalf {
     waits: bool,
     /// Whether the reads after the last message wait forever.
     stays_open: bool,
+    #[cfg(feature = "std")]
+    peer_uid: Option<connection::Uid>,
 }
 
 impl MockReadHalf {
@@ -243,6 +256,11 @@ impl ReadHalf for MockReadHalf {
         let _ = result.take_fds();
 
         Ok(result)
+    }
+
+    #[cfg(feature = "std")]
+    fn peer_uid(&self) -> crate::Result<Option<connection::Uid>> {
+        Ok(self.peer_uid)
     }
 }
 

@@ -21,7 +21,7 @@ use std::{
     path::Path,
 };
 
-use crate::connection::{Credentials, PassedCredentials, socket::ReadResult};
+use crate::connection::{Credentials, PassedCredentials, Uid, socket::ReadResult};
 #[cfg(target_os = "linux")]
 use crate::log::debug2format;
 
@@ -89,6 +89,17 @@ pub fn set_pass_fds(fd: impl AsFd, pass: bool) -> io::Result<()> {
     match zocket::set_pass_rights(fd, pass) {
         Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(()),
         result => result,
+    }
+}
+
+/// The user that the peer of a Unix socket ran as when it connected, or `None` on a platform whose
+/// sockets don't tell it.
+#[doc(hidden)]
+pub fn peer_uid(fd: impl AsFd) -> io::Result<Option<Uid>> {
+    match zocket::peer_credentials(fd) {
+        Ok(peer) => Ok(Some(peer.uid)),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(None),
+        Err(e) => Err(e),
     }
 }
 

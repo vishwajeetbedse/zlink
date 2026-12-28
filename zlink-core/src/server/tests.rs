@@ -10,14 +10,14 @@ use core::{
 use serde::Deserialize;
 
 use super::*;
-#[cfg(feature = "std")]
-use crate::test_utils::fds::fd;
 use crate::{
     Call, ReadyListener, Service,
     connection::{PeerInfo, socket::ReadHalf},
     service::{HandleResult, Infallible},
     test_utils::mock_socket::MockSocket,
 };
+#[cfg(feature = "std")]
+use crate::{connection::Uid, test_utils::fds::fd};
 
 #[tokio::test]
 async fn confirmed_upgrade_is_handed_over() {
@@ -611,6 +611,35 @@ async fn full_server_with_replies_to_send_closes_further_connections() {
 }
 
 #[cfg(feature = "std")]
+#[test]
+fn clients_of_one_user_leave_room_for_those_of_others() {
+    let calls = Rc::new(Calls::stopping_after(1));
+    let mut listener = Sockets::of_users(&[1, 1, 1, 1, 1, 1, 2, 2, 3]);
+    let mut service = Stopping(calls.clone());
+    let mut run = pin!(Server::serve(
+        &mut listener,
+        &mut service,
+        Vec::new(),
+        // This has room for six connections.
+        FdLimit::with_max_fds(16),
+        calls.stop.raised(),
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    let served = (0..1000)
+        .find_map(|_| match run.as_mut().poll(&mut cx) {
+            Poll::Ready(served) => Some(served.unwrap()),
+            Poll::Pending => None,
+        })
+        .expect("the server refused the only client of the last user");
+    let mut users: Vec<_> = served
+        .iter()
+        .filter_map(|conn| conn.read().peer_user())
+        .collect();
+    users.sort();
+    assert_eq!(users, [1, 1, 1, 1, 2, 3]);
+}
+
+#[cfg(feature = "std")]
 #[tokio::test]
 async fn fds_of_a_call_make_room_for_those_of_the_next_client() {
     let calls = Rc::new(Calls::stopping_after(0));
@@ -1163,6 +1192,25 @@ impl Service<MockSocket> for Echo {
 // Hands out its sockets, one connection after the other, and then reports its closure.
 #[derive(Debug)]
 pub(super) struct Sockets(pub(super) Option<VecDeque<MockSocket>>);
+
+impl Sockets {
+    // The sockets of a client of each of `users`, all of which stay connected. The last client
+    // makes a `Count` call, and the others do nothing.
+    #[cfg(feature = "std")]
+    pub(super) fn of_users(users: &[u32]) -> Self {
+        let mut reads: &[&[u8]] = &[b"{\"method\":\"org.example.Count\"}\0"];
+        let mut sockets = VecDeque::new();
+        for user in users.iter().rev() {
+            let socket = MockSocket::with_reads(reads, Vec::new())
+                .with_peer_uid(Uid::from_raw(*user))
+                .staying_open();
+            sockets.push_front(socket);
+            reads = &[];
+        }
+
+        Self(Some(sockets))
+    }
+}
 
 impl listener::Listener for Sockets {
     type Socket = MockSocket;

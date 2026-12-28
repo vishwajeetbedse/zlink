@@ -12,6 +12,8 @@ use crate::{Result, varlink_service};
 
 #[cfg(feature = "server")]
 use super::FdUsage;
+#[cfg(all(feature = "std", feature = "server"))]
+use super::Uid;
 use super::{
     BUFFER_SIZE, Call, MAX_BUFFER_SIZE, RecvResult,
     reply::{self, Received, Reply},
@@ -330,6 +332,25 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             ExpectedFds::NONE,
         )
         .await
+    }
+
+    /// The ID of the user of the client at the other end, if the client has one that its socket can
+    /// tell, for the limit of a server on what each user can take up (see [`FdUsage`]).
+    #[cfg(feature = "server")]
+    pub(crate) fn peer_user(&self) -> Option<u32> {
+        #[cfg(feature = "std")]
+        return match self.socket.peer_uid() {
+            Ok(user) => user.map(Uid::as_raw),
+            Err(e) => {
+                debug!("connection {}: failed to tell its user: {:?}", self.id, e);
+
+                // No user has this ID, so the clients whose user we can't tell count as one.
+                Some(u32::MAX)
+            }
+        };
+        // Only the sockets of `std` can tell.
+        #[cfg(not(feature = "std"))]
+        return None;
     }
 
     /// Count the file descriptors that the connection takes up now, if a server serves it: its own,
